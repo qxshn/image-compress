@@ -172,8 +172,8 @@ async function encodePngWithQuality(
 }
 
 /**
- * PNG 量化压缩：通过减少颜色数来逼近目标大小
- * 利用 gifenc 的 quantize 进行调色板量化，再编码为 PNG
+ * PNG 量化压缩：通过颜色数二分查找逼近目标大小
+ * 在 16-256 色范围内二分搜索，找到不超过目标大小的最大颜色数
  */
 async function compressPngToTarget(
   bitmap: ImageBitmap,
@@ -186,22 +186,25 @@ async function compressPngToTarget(
   ctx.drawImage(bitmap, 0, 0, width, height);
   const imageData = ctx.getImageData(0, 0, width, height);
 
-  // 先尝试标准 PNG 输出
+  // 先尝试标准 PNG 输出（无损）
   const fullBlob = await canvas.convertToBlob({ type: 'image/png' });
   if (fullBlob.size <= targetBytes) {
     return { blob: fullBlob, reached: true };
   }
 
-  // 逐步减少颜色数：256 → 128 → 64 → 32 → 16
+  // 二分查找颜色数：找到不超过 targetBytes 的最大颜色数
   const { quantize, applyPalette } = await import('gifenc');
-  const colorSteps = [256, 128, 64, 32, 16];
-  let bestBlob: Blob = fullBlob;
+  let low = 16;
+  let high = 256;
+  let bestBlob: Blob | null = null;
+  let iterations = 0;
+  const maxIterations = 8; // log2(240) ≈ 8
 
-  for (const colors of colorSteps) {
+  while (low <= high && iterations < maxIterations) {
+    const colors = Math.round((low + high) / 2);
     const palette = quantize(imageData.data, colors);
     const indexed = applyPalette(imageData.data, palette);
 
-    // 将量化后的像素写回 canvas，再编码为 PNG
     const outData = new ImageData(width, height);
     for (let i = 0; i < indexed.length; i++) {
       const color = palette[indexed[i]];
@@ -214,12 +217,32 @@ async function compressPngToTarget(
     const blob = await canvas.convertToBlob({ type: 'image/png' });
 
     if (blob.size <= targetBytes) {
-      return { blob, reached: true };
+      bestBlob = blob;
+      low = colors + 1; // 尝试更多颜色（更大文件但更高质量）
+    } else {
+      high = colors - 1; // 需要更少颜色
     }
-    bestBlob = blob;
+    iterations++;
   }
 
-  return { blob: bestBlob, reached: bestBlob.size <= targetBytes };
+  if (bestBlob) {
+    return { blob: bestBlob, reached: true };
+  }
+
+  // 16 色仍超标，返回 16 色结果
+  const palette = quantize(imageData.data, 16);
+  const indexed = applyPalette(imageData.data, palette);
+  const outData = new ImageData(width, height);
+  for (let i = 0; i < indexed.length; i++) {
+    const color = palette[indexed[i]];
+    outData.data[i * 4] = color[0];
+    outData.data[i * 4 + 1] = color[1];
+    outData.data[i * 4 + 2] = color[2];
+    outData.data[i * 4 + 3] = 255;
+  }
+  ctx.putImageData(outData, 0, 0);
+  const minBlob = await canvas.convertToBlob({ type: 'image/png' });
+  return { blob: minBlob, reached: minBlob.size <= targetBytes };
 }
 
 /**
@@ -248,7 +271,7 @@ async function compressToTargetSize(
     return { blob, width, height, targetSizeReached: reached };
   }
 
-  // GIF 格式：通过减少调色板颜色数逼近目标
+  // GIF 格式：通过颜色数二分查找逼近目标
   if (settings.outputFormat === 'gif') {
     const canvas = new OffscreenCanvas(width, height);
     const ctx = canvas.getContext('2d')!;
@@ -256,10 +279,15 @@ async function compressToTargetSize(
     const imageData = ctx.getImageData(0, 0, width, height);
     const { GIFEncoder, quantize, applyPalette } = await import('gifenc');
 
-    const colorSteps = [256, 128, 64, 32, 16];
+    // 二分查找颜色数（16-256）
+    let low = 16;
+    let high = 256;
     let bestBlob: Blob | null = null;
+    let iterations = 0;
+    const maxIterations = 8;
 
-    for (const colors of colorSteps) {
+    while (low <= high && iterations < maxIterations) {
+      const colors = Math.round((low + high) / 2);
       const palette = quantize(imageData.data, colors);
       const index = applyPalette(imageData.data, palette);
       const gif = GIFEncoder();
@@ -268,12 +296,26 @@ async function compressToTargetSize(
       const blob = new Blob([gif.bytes().buffer as ArrayBuffer], { type: 'image/gif' });
 
       if (blob.size <= targetBytes) {
-        return { blob, width, height, targetSizeReached: true };
+        bestBlob = blob;
+        low = colors + 1;
+      } else {
+        high = colors - 1;
       }
-      bestBlob = blob;
+      iterations++;
     }
 
-    return { blob: bestBlob!, width, height, targetSizeReached: bestBlob!.size <= targetBytes };
+    if (bestBlob) {
+      return { blob: bestBlob, width, height, targetSizeReached: true };
+    }
+
+    // 16 色仍超标
+    const palette = quantize(imageData.data, 16);
+    const index = applyPalette(imageData.data, palette);
+    const gif = GIFEncoder();
+    gif.writeFrame(index, width, height, { palette });
+    gif.finish();
+    const minBlob = new Blob([gif.bytes().buffer as ArrayBuffer], { type: 'image/gif' });
+    return { blob: minBlob, width, height, targetSizeReached: minBlob.size <= targetBytes };
   }
 
   // JPEG/WebP/AVIF：二分查找质量（12 次迭代，精度约 ±0.02%）
